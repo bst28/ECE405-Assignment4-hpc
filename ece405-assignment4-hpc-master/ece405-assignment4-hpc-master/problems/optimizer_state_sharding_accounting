@@ -1,0 +1,327 @@
+# ============================================================
+# Problem: optimizer_state_sharding_accounting
+# Profile memory + speed with and without optimizer sharding
+# ============================================================
+
+import os
+import time
+from typing import Any, Type
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+
+# ============================================================
+# XL Transformer Model
+# ============================================================
+
+class XLTransformerModel(nn.Module):
+    def __init__(
+        self,
+        vocab_size=10000,
+        d_model=512,
+        nhead=8,
+        num_layers=8,
+        dim_feedforward=2048,
+        seq_len=256
+    ):
+        super().__init__()
+
+        self.embedding = nn.Embedding(vocab_size, d_model)
+        self.pos_embedding = nn.Parameter(torch.randn(1, seq_len, d_model))
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            batch_first=True
+        )
+
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers
+        )
+
+        self.fc = nn.Linear(d_model, vocab_size)
+
+    def forward(self, x):
+        x = self.embedding(x) + self.pos_embedding
+        x = self.transformer(x)
+        x = self.fc(x)
+        return x
+
+
+# ============================================================
+# Sharded Optimizer
+# ============================================================
+
+class ShardedOptimizer(torch.optim.Optimizer):
+    def __init__(
+        self,
+        params,
+        optimizer_cls: Type[torch.optim.Optimizer],
+        **kwargs: Any
+    ):
+        self.rank = dist.get_rank()
+        self.world_size = dist.get_world_size()
+        self.optimizer_cls = optimizer_cls
+        self.optimizer_kwargs = kwargs
+
+        defaults = {}
+        super().__init__(params, defaults)
+
+        self.local_param_groups = []
+        self.local_params = []
+
+        old_param_groups = self.param_groups
+        self.param_groups = []
+
+        for group in old_param_groups:
+            self.add_param_group(group)
+
+        self.optim = self.optimizer_cls(
+            self.local_param_groups,
+            **self.optimizer_kwargs
+        )
+
+    def add_param_group(self, param_group):
+        params = param_group["params"]
+
+        if isinstance(params, torch.Tensor):
+            params = [params]
+        else:
+            params = list(params)
+
+        full_group = dict(param_group)
+        full_group["params"] = params
+        self.param_groups.append(full_group)
+
+        local_params = []
+
+        for idx, param in enumerate(params):
+            if idx % self.world_size == self.rank:
+                local_params.append(param)
+                self.local_params.append(param)
+
+        if len(local_params) > 0:
+            local_group = dict(param_group)
+            local_group["params"] = local_params
+            self.local_param_groups.append(local_group)
+
+            if hasattr(self, "optim"):
+                self.optim.add_param_group(local_group)
+
+    def step(self, closure=None, **kwargs):
+        loss = self.optim.step(closure=closure, **kwargs)
+        self.synchronize_parameters()
+        return loss
+
+    def synchronize_parameters(self):
+        for group in self.param_groups:
+            params = group["params"]
+
+            for idx, param in enumerate(params):
+                owner_rank = idx % self.world_size
+                dist.broadcast(param.data, src=owner_rank)
+
+    def zero_grad(self, set_to_none=False):
+        for group in self.param_groups:
+            for param in group["params"]:
+                if param.grad is not None:
+                    if set_to_none:
+                        param.grad = None
+                    else:
+                        param.grad.detach_()
+                        param.grad.zero_()
+
+
+# ============================================================
+# Helper Functions
+# ============================================================
+
+def print_memory(rank, label):
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_allocated() / 1024**3
+    reserved = torch.cuda.memory_reserved() / 1024**3
+    peak = torch.cuda.max_memory_allocated() / 1024**3
+
+    if rank == 0:
+        print(
+            f"{label} | "
+            f"Allocated: {allocated:.3f} GB | "
+            f"Reserved: {reserved:.3f} GB | "
+            f"Peak: {peak:.3f} GB"
+        )
+
+
+def estimate_model_memory(model, optimizer_is_sharded, world_size):
+    total_params = sum(p.numel() for p in model.parameters())
+
+    # Parameters are FP32 in this script
+    param_memory_gb = total_params * 4 / 1024**3
+
+    # Gradients are FP32
+    grad_memory_gb = total_params * 4 / 1024**3
+
+    # AdamW stores two FP32 states: exp_avg and exp_avg_sq
+    optim_memory_gb = total_params * 8 / 1024**3
+
+    if optimizer_is_sharded:
+        optim_memory_gb = optim_memory_gb / world_size
+
+    return param_memory_gb, grad_memory_gb, optim_memory_gb
+
+
+# ============================================================
+# Worker Function
+# ============================================================
+
+def train_worker(rank, world_size, use_sharded_optimizer):
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29500"
+
+    dist.init_process_group(
+        backend="nccl",
+        rank=rank,
+        world_size=world_size
+    )
+
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+
+    torch.manual_seed(0)
+
+    torch.cuda.reset_peak_memory_stats()
+
+    model = XLTransformerModel().to(device)
+
+    print_memory(rank, "After model initialization")
+
+    if use_sharded_optimizer:
+        optimizer = ShardedOptimizer(
+            model.parameters(),
+            optim.AdamW,
+            lr=1e-4
+        )
+    else:
+        optimizer = optim.AdamW(
+            model.parameters(),
+            lr=1e-4
+        )
+
+    criterion = nn.CrossEntropyLoss()
+
+    batch_size = 4
+    seq_len = 256
+    vocab_size = 10000
+    num_steps = 5
+
+    total_times = []
+
+    param_mem, grad_mem, optim_mem = estimate_model_memory(
+        model,
+        use_sharded_optimizer,
+        world_size
+    )
+
+    if rank == 0:
+        print("\nEstimated memory breakdown:")
+        print(f"Parameters: {param_mem:.3f} GB")
+        print(f"Gradients: {grad_mem:.3f} GB")
+        print(f"Optimizer states: {optim_mem:.3f} GB")
+
+    for step in range(num_steps):
+        x = torch.randint(
+            0,
+            vocab_size,
+            (batch_size, seq_len),
+            device=device
+        )
+
+        y = torch.randint(
+            0,
+            vocab_size,
+            (batch_size, seq_len),
+            device=device
+        )
+
+        torch.cuda.synchronize()
+        start = time.time()
+
+        optimizer.zero_grad()
+
+        output = model(x)
+
+        loss = criterion(
+            output.view(-1, vocab_size),
+            y.view(-1)
+        )
+
+        loss.backward()
+
+        print_memory(rank, f"Step {step} directly before optimizer step")
+
+        optimizer.step()
+
+        torch.cuda.synchronize()
+        end = time.time()
+
+        print_memory(rank, f"Step {step} directly after optimizer step")
+
+        total_times.append(end - start)
+
+        if rank == 0:
+            print(
+                f"Step {step:02d} | "
+                f"Time: {end - start:.6f} sec"
+            )
+
+    if rank == 0:
+        avg_time = sum(total_times) / len(total_times)
+
+        print("\n====================================")
+        if use_sharded_optimizer:
+            print("Sharded Optimizer Summary")
+        else:
+            print("Regular Optimizer Summary")
+        print("====================================")
+        print(f"Average time per iteration: {avg_time:.6f} sec")
+
+    dist.destroy_process_group()
+
+
+# ============================================================
+# Main
+# ============================================================
+
+def main():
+    world_size = 2
+
+    print("\n====================================")
+    print("Running WITHOUT optimizer sharding")
+    print("====================================")
+
+    mp.spawn(
+        train_worker,
+        args=(world_size, False),
+        nprocs=world_size,
+        join=True
+    )
+
+    print("\n====================================")
+    print("Running WITH optimizer sharding")
+    print("====================================")
+
+    mp.spawn(
+        train_worker,
+        args=(world_size, True),
+        nprocs=world_size,
+        join=True
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,197 @@
+# ============================================================
+# Problem: distributed_communication_single_node
+# Benchmark all-reduce runtime on a single node
+# ============================================================
+
+import os
+import time
+import argparse
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+
+# ============================================================
+# Convert MB/GB size into number of float32 elements
+# ============================================================
+
+def size_to_num_elements(size_str):
+
+    # float32 uses 4 bytes
+    bytes_per_float = 4
+
+    if size_str.endswith("MB"):
+        size_bytes = int(size_str.replace("MB", "")) * 1024 * 1024
+    elif size_str.endswith("GB"):
+        size_bytes = int(size_str.replace("GB", "")) * 1024 * 1024 * 1024
+    else:
+        raise ValueError("Use sizes like 1MB, 10MB, 100MB, or 1GB")
+
+    return size_bytes // bytes_per_float
+
+
+# ============================================================
+# Worker function run by each process
+# ============================================================
+
+def run_worker(rank, world_size, backend, device_type, data_size, num_iters):
+
+    # --------------------------------------------------------
+    # Set distributed environment variables
+    # --------------------------------------------------------
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29500"
+
+    # --------------------------------------------------------
+    # Initialize process group
+    # --------------------------------------------------------
+
+    dist.init_process_group(
+        backend=backend,
+        rank=rank,
+        world_size=world_size
+    )
+
+    # --------------------------------------------------------
+    # Select device
+    # --------------------------------------------------------
+
+    if device_type == "cuda":
+        torch.cuda.set_device(rank)
+        device = torch.device(f"cuda:{rank}")
+    else:
+        device = torch.device("cpu")
+
+    # --------------------------------------------------------
+    # Create tensor
+    # --------------------------------------------------------
+
+    num_elements = size_to_num_elements(data_size)
+
+    tensor = torch.ones(
+        num_elements,
+        dtype=torch.float32,
+        device=device
+    )
+
+    # --------------------------------------------------------
+    # Warm-up all-reduce operations
+    # --------------------------------------------------------
+
+    for _ in range(5):
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+
+        if device_type == "cuda":
+            torch.cuda.synchronize()
+
+    # Make sure all processes start timing together
+    dist.barrier()
+
+    # --------------------------------------------------------
+    # Time all-reduce operations
+    # --------------------------------------------------------
+
+    start_time = time.time()
+
+    for _ in range(num_iters):
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+
+        if device_type == "cuda":
+            torch.cuda.synchronize()
+
+    dist.barrier()
+
+    end_time = time.time()
+
+    # --------------------------------------------------------
+    # Print result only from rank 0
+    # --------------------------------------------------------
+
+    avg_time = (end_time - start_time) / num_iters
+
+    if rank == 0:
+        print(
+            f"Backend: {backend:5s} | "
+            f"Device: {device_type:4s} | "
+            f"Processes: {world_size} | "
+            f"Size: {data_size:5s} | "
+            f"Avg all-reduce time: {avg_time:.6f} sec"
+        )
+
+    # --------------------------------------------------------
+    # Clean up process group
+    # --------------------------------------------------------
+
+    dist.destroy_process_group()
+
+
+# ============================================================
+# Main benchmark function
+# ============================================================
+
+def main():
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="gloo",
+        choices=["gloo", "nccl"]
+    )
+
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cpu",
+        choices=["cpu", "cuda"]
+    )
+
+    parser.add_argument(
+        "--world_size",
+        type=int,
+        default=2
+    )
+
+    parser.add_argument(
+        "--data_size",
+        type=str,
+        default="1MB",
+        choices=["1MB", "10MB", "100MB", "1GB"]
+    )
+
+    parser.add_argument(
+        "--num_iters",
+        type=int,
+        default=20
+    )
+
+    args = parser.parse_args()
+
+    # NCCL only works with CUDA
+    if args.backend == "nccl" and args.device != "cuda":
+        raise ValueError("NCCL requires CUDA/GPU.")
+
+    # Do not use more GPUs than available
+    if args.device == "cuda":
+        assert torch.cuda.device_count() >= args.world_size, \
+            "Not enough GPUs available."
+
+    # Spawn one process per rank
+    mp.spawn(
+        run_worker,
+        args=(
+            args.world_size,
+            args.backend,
+            args.device,
+            args.data_size,
+            args.num_iters
+        ),
+        nprocs=args.world_size,
+        join=True
+    )
+
+
+if __name__ == "__main__":
+    main()

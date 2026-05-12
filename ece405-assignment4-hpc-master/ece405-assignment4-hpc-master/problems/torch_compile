@@ -1,0 +1,469 @@
+# ============================================================
+# Problem 7
+# torch.compile Benchmarking
+# ============================================================
+
+# Import libraries
+import time
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ============================================================
+# Device Setup
+# ============================================================
+
+# Use GPU if available
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+# ============================================================
+# Problem 7(a)
+# Attention Benchmark
+# ============================================================
+
+class AttentionModule(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+    # Forward attention pass
+    def forward(self, Q, K, V):
+
+        return F.scaled_dot_product_attention(
+            Q,
+            K,
+            V
+        )
+
+
+# ============================================================
+# Attention Benchmark Function
+# ============================================================
+
+def benchmark_attention(
+
+    model,
+    d_model,
+    seq_len,
+    batch_size=8,
+    warmup_steps=5,
+    timed_steps=100
+):
+
+    # --------------------------------------------------------
+    # Create Random Inputs
+    # --------------------------------------------------------
+
+    Q = torch.randn(
+        batch_size,
+        seq_len,
+        d_model,
+        device=device,
+        requires_grad=True
+    )
+
+    K = torch.randn(
+        batch_size,
+        seq_len,
+        d_model,
+        device=device,
+        requires_grad=True
+    )
+
+    V = torch.randn(
+        batch_size,
+        seq_len,
+        d_model,
+        device=device,
+        requires_grad=True
+    )
+
+    # ========================================================
+    # Warm-Up
+    # ========================================================
+
+    for _ in range(warmup_steps):
+
+        output = model(Q, K, V)
+
+        loss = output.sum()
+
+        loss.backward()
+
+        # Clear gradients
+        Q.grad = None
+        K.grad = None
+        V.grad = None
+
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+    # ========================================================
+    # Forward Timing
+    # ========================================================
+
+    forward_times = []
+
+    for _ in range(timed_steps):
+
+        start = time.time()
+
+        output = model(Q, K, V)
+
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+        end = time.time()
+
+        forward_times.append(end - start)
+
+    # ========================================================
+    # Backward Timing
+    # ========================================================
+
+    backward_times = []
+
+    for _ in range(timed_steps):
+
+        output = model(Q, K, V)
+
+        loss = output.sum()
+
+        start = time.time()
+
+        loss.backward()
+
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+        end = time.time()
+
+        backward_times.append(end - start)
+
+        # Clear gradients
+        Q.grad = None
+        K.grad = None
+        V.grad = None
+
+    # Average timings
+    avg_forward = (
+        sum(forward_times) / len(forward_times)
+    )
+
+    avg_backward = (
+        sum(backward_times) / len(backward_times)
+    )
+
+    return avg_forward, avg_backward
+
+
+# ============================================================
+# Create Attention Models
+# ============================================================
+
+# Vanilla attention
+vanilla_attention = AttentionModule().to(device)
+
+# Compiled attention
+compiled_attention = torch.compile(
+    AttentionModule().to(device)
+)
+
+# ============================================================
+# Run Attention Benchmarks
+# ============================================================
+
+print("================================================")
+print("Problem 7(a) - Attention Benchmark")
+print("================================================")
+
+d_model = 64
+seq_len = 1024
+
+# Vanilla benchmark
+vanilla_forward, vanilla_backward = benchmark_attention(
+    vanilla_attention,
+    d_model,
+    seq_len
+)
+
+# Compiled benchmark
+compiled_forward, compiled_backward = benchmark_attention(
+    compiled_attention,
+    d_model,
+    seq_len
+)
+
+# Print results
+print("\nVanilla Attention")
+print(f"Forward Time : {vanilla_forward:.6f} sec")
+print(f"Backward Time: {vanilla_backward:.6f} sec")
+
+print("\nCompiled Attention")
+print(f"Forward Time : {compiled_forward:.6f} sec")
+print(f"Backward Time: {compiled_backward:.6f} sec")
+
+
+# ============================================================
+# Problem 7(b)
+# Transformer Benchmark
+# ============================================================
+
+class BasicTransformer(nn.Module):
+
+    def __init__(
+        self,
+        vocab_size,
+        d_model,
+        nhead,
+        num_layers,
+        dim_feedforward,
+        seq_len
+    ):
+        super().__init__()
+
+        # Embedding layer
+        self.embedding = nn.Embedding(
+            vocab_size,
+            d_model
+        )
+
+        # Positional embeddings
+        self.pos_embedding = nn.Parameter(
+            torch.randn(1, seq_len, d_model)
+        )
+
+        # Transformer encoder layer
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            batch_first=True
+        )
+
+        # Stack transformer layers
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers
+        )
+
+        # Final linear layer
+        self.fc = nn.Linear(
+            d_model,
+            vocab_size
+        )
+
+    # Forward pass
+    def forward(self, x):
+
+        x = self.embedding(x) + self.pos_embedding
+
+        x = self.transformer(x)
+
+        x = self.fc(x)
+
+        return x
+
+
+# ============================================================
+# Transformer Benchmark Function
+# ============================================================
+
+def benchmark_transformer(
+
+    model,
+    batch_size=8,
+    seq_len=512,
+    vocab_size=10000,
+    warmup_steps=5,
+    timed_steps=100
+):
+
+    # Random input data
+    x = torch.randint(
+        0,
+        vocab_size,
+        (batch_size, seq_len),
+        device=device
+    )
+
+    # Random target labels
+    y = torch.randint(
+        0,
+        vocab_size,
+        (batch_size, seq_len),
+        device=device
+    )
+
+    # Loss function
+    criterion = nn.CrossEntropyLoss()
+
+    # Optimizer
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=1e-3
+    )
+
+    # ========================================================
+    # Warm-Up
+    # ========================================================
+
+    for _ in range(warmup_steps):
+
+        optimizer.zero_grad()
+
+        output = model(x)
+
+        loss = criterion(
+            output.view(-1, vocab_size),
+            y.view(-1)
+        )
+
+        loss.backward()
+
+        optimizer.step()
+
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+    # ========================================================
+    # Forward Timing
+    # ========================================================
+
+    forward_times = []
+
+    for _ in range(timed_steps):
+
+        start = time.time()
+
+        output = model(x)
+
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+        end = time.time()
+
+        forward_times.append(end - start)
+
+    # ========================================================
+    # Full Training Step Timing
+    # ========================================================
+
+    train_times = []
+
+    for _ in range(timed_steps):
+
+        optimizer.zero_grad()
+
+        start = time.time()
+
+        output = model(x)
+
+        loss = criterion(
+            output.view(-1, vocab_size),
+            y.view(-1)
+        )
+
+        loss.backward()
+
+        optimizer.step()
+
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+        end = time.time()
+
+        train_times.append(end - start)
+
+    avg_forward = (
+        sum(forward_times) / len(forward_times)
+    )
+
+    avg_train = (
+        sum(train_times) / len(train_times)
+    )
+
+    return avg_forward, avg_train
+
+
+# ============================================================
+# Create Transformer Models
+# ============================================================
+
+# Vanilla transformer
+vanilla_transformer = BasicTransformer(
+    vocab_size=10000,
+    d_model=256,
+    nhead=8,
+    num_layers=6,
+    dim_feedforward=1024,
+    seq_len=512
+).to(device)
+
+# Compiled transformer
+compiled_transformer = torch.compile(
+    BasicTransformer(
+        vocab_size=10000,
+        d_model=256,
+        nhead=8,
+        num_layers=6,
+        dim_feedforward=1024,
+        seq_len=512
+    ).to(device)
+)
+
+# ============================================================
+# Run Transformer Benchmarks
+# ============================================================
+
+print("\n================================================")
+print("Problem 7(b) - Transformer Benchmark")
+print("================================================")
+
+# Vanilla benchmark
+vanilla_forward, vanilla_train = benchmark_transformer(
+    vanilla_transformer
+)
+
+# Compiled benchmark
+compiled_forward, compiled_train = benchmark_transformer(
+    compiled_transformer
+)
+
+# Print results
+print("\nVanilla Transformer")
+print(f"Forward Time      : {vanilla_forward:.6f} sec")
+print(f"Training Step Time: {vanilla_train:.6f} sec")
+
+print("\nCompiled Transformer")
+print(f"Forward Time      : {compiled_forward:.6f} sec")
+print(f"Training Step Time: {compiled_train:.6f} sec")
+
+
+# ============================================================
+# Deliverable Tables
+# ============================================================
+
+print("\n================================================")
+print("Problem 7(a) Deliverable Table")
+print("================================================")
+
+print("""
+| Model Type          | Forward Time | Backward Time |
+|---------------------|--------------|----------------|
+| Vanilla Attention   | ____ sec     | ____ sec       |
+| Compiled Attention  | ____ sec     | ____ sec       |
+""")
+
+print("\n================================================")
+print("Problem 7(b) Deliverable Table")
+print("================================================")
+
+print("""
+| Model Type             | Forward Time | Training Step Time |
+|------------------------|--------------|--------------------|
+| Vanilla Transformer    | ____ sec     | ____ sec           |
+| Compiled Transformer   | ____ sec     | ____ sec           |
+""")

@@ -1,0 +1,450 @@
+# ============================================================
+# Problem: ddp_bucketed_benchmarking
+# Benchmark bucketed DDP communication performance
+# ============================================================
+
+import os
+import time
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+
+# ============================================================
+# XL Transformer Model
+# ============================================================
+
+class XLTransformerModel(nn.Module):
+
+    def __init__(
+        self,
+        vocab_size=10000,
+        d_model=512,
+        nhead=8,
+        num_layers=8,
+        dim_feedforward=2048,
+        seq_len=256
+    ):
+        super().__init__()
+
+        self.embedding = nn.Embedding(vocab_size, d_model)
+
+        self.pos_embedding = nn.Parameter(
+            torch.randn(1, seq_len, d_model)
+        )
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            batch_first=True
+        )
+
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers
+        )
+
+        self.fc = nn.Linear(d_model, vocab_size)
+
+    def forward(self, x):
+
+        x = self.embedding(x) + self.pos_embedding
+
+        x = self.transformer(x)
+
+        x = self.fc(x)
+
+        return x
+
+
+# ============================================================
+# Bucketed DDP Wrapper
+# ============================================================
+
+class BucketedDDP(nn.Module):
+
+    def __init__(self, module, bucket_size_mb):
+
+        super().__init__()
+
+        self.module = module
+
+        self.world_size = dist.get_world_size()
+
+        self.bucket_size_bytes = (
+            bucket_size_mb * 1024 * 1024
+        )
+
+        self.handles = []
+
+        self.buckets = []
+
+        # ----------------------------------------------------
+        # Broadcast parameters
+        # ----------------------------------------------------
+
+        for param in self.module.parameters():
+
+            dist.broadcast(param.data, src=0)
+
+        # ----------------------------------------------------
+        # Create buckets
+        # ----------------------------------------------------
+
+        self._build_buckets()
+
+        # ----------------------------------------------------
+        # Register backward hooks
+        # ----------------------------------------------------
+
+        self._register_hooks()
+
+    # ========================================================
+    # Build gradient buckets
+    # ========================================================
+
+    def _build_buckets(self):
+
+        current_bucket = []
+
+        current_size = 0
+
+        params = list(
+            self.module.parameters()
+        )[::-1]
+
+        for param in params:
+
+            if not param.requires_grad:
+                continue
+
+            param_size = (
+                param.numel()
+                * param.element_size()
+            )
+
+            if (
+                current_size + param_size
+                > self.bucket_size_bytes
+                and current_bucket
+            ):
+
+                self.buckets.append(current_bucket)
+
+                current_bucket = []
+
+                current_size = 0
+
+            current_bucket.append(param)
+
+            current_size += param_size
+
+        if current_bucket:
+
+            self.buckets.append(current_bucket)
+
+        self.param_to_bucket = {}
+
+        for bucket_id, bucket in enumerate(self.buckets):
+
+            for param in bucket:
+
+                self.param_to_bucket[param] = bucket_id
+
+    # ========================================================
+    # Register gradient hooks
+    # ========================================================
+
+    def _register_hooks(self):
+
+        self.bucket_ready_count = [
+            0 for _ in self.buckets
+        ]
+
+        self.bucket_sizes = [
+            len(bucket)
+            for bucket in self.buckets
+        ]
+
+        self.bucket_launched = [
+            False for _ in self.buckets
+        ]
+
+        for param in self.module.parameters():
+
+            if param.requires_grad:
+
+                param.register_hook(
+                    self._make_hook(param)
+                )
+
+    # ========================================================
+    # Create communication hook
+    # ========================================================
+
+    def _make_hook(self, param):
+
+        def hook(grad):
+
+            bucket_id = self.param_to_bucket[param]
+
+            self.bucket_ready_count[bucket_id] += 1
+
+            # Launch communication once bucket is ready
+            if (
+                self.bucket_ready_count[bucket_id]
+                == self.bucket_sizes[bucket_id]
+                and not self.bucket_launched[bucket_id]
+            ):
+
+                self._launch_bucket_allreduce(bucket_id)
+
+            return grad
+
+        return hook
+
+    # ========================================================
+    # Launch bucket all-reduce
+    # ========================================================
+
+    def _launch_bucket_allreduce(self, bucket_id):
+
+        bucket = self.buckets[bucket_id]
+
+        grad_views = []
+
+        shapes = []
+
+        sizes = []
+
+        for param in bucket:
+
+            grad_views.append(
+                param.grad.view(-1)
+            )
+
+            shapes.append(
+                param.grad.shape
+            )
+
+            sizes.append(
+                param.grad.numel()
+            )
+
+        flat_grad = torch.cat(grad_views)
+
+        handle = dist.all_reduce(
+            flat_grad,
+            op=dist.ReduceOp.SUM,
+            async_op=True
+        )
+
+        self.handles.append(
+            {
+                "handle": handle,
+                "flat_grad": flat_grad,
+                "bucket": bucket,
+                "shapes": shapes,
+                "sizes": sizes
+            }
+        )
+
+        self.bucket_launched[bucket_id] = True
+
+    # ========================================================
+    # Forward pass
+    # ========================================================
+
+    def forward(self, *inputs, **kwargs):
+
+        return self.module(*inputs, **kwargs)
+
+    # ========================================================
+    # Finish synchronization
+    # ========================================================
+
+    def finish_gradient_synchronization(self):
+
+        for item in self.handles:
+
+            item["handle"].wait()
+
+            flat_grad = (
+                item["flat_grad"]
+                / self.world_size
+            )
+
+            offset = 0
+
+            for param, shape, size in zip(
+                item["bucket"],
+                item["shapes"],
+                item["sizes"]
+            ):
+
+                grad_slice = flat_grad[
+                    offset:offset + size
+                ].view(shape)
+
+                param.grad.copy_(grad_slice)
+
+                offset += size
+
+        self.handles.clear()
+
+        self.bucket_ready_count = [
+            0 for _ in self.buckets
+        ]
+
+        self.bucket_launched = [
+            False for _ in self.buckets
+        ]
+
+
+# ============================================================
+# Worker Function
+# ============================================================
+
+def train_worker(rank, world_size, bucket_size_mb):
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+
+    os.environ["MASTER_PORT"] = "29500"
+
+    dist.init_process_group(
+        backend="nccl",
+        rank=rank,
+        world_size=world_size
+    )
+
+    torch.cuda.set_device(rank)
+
+    device = torch.device(f"cuda:{rank}")
+
+    model = XLTransformerModel().to(device)
+
+    ddp_model = BucketedDDP(
+        model,
+        bucket_size_mb
+    )
+
+    criterion = nn.CrossEntropyLoss()
+
+    optimizer = optim.AdamW(
+        ddp_model.parameters(),
+        lr=1e-4
+    )
+
+    batch_size = 4
+    seq_len = 256
+    vocab_size = 10000
+    num_steps = 10
+
+    total_times = []
+
+    for step in range(num_steps):
+
+        x = torch.randint(
+            0,
+            vocab_size,
+            (batch_size, seq_len),
+            device=device
+        )
+
+        y = torch.randint(
+            0,
+            vocab_size,
+            (batch_size, seq_len),
+            device=device
+        )
+
+        torch.cuda.synchronize()
+
+        step_start = time.time()
+
+        optimizer.zero_grad()
+
+        output = ddp_model(x)
+
+        loss = criterion(
+            output.view(-1, vocab_size),
+            y.view(-1)
+        )
+
+        loss.backward()
+
+        ddp_model.finish_gradient_synchronization()
+
+        optimizer.step()
+
+        torch.cuda.synchronize()
+
+        step_end = time.time()
+
+        total_time = step_end - step_start
+
+        total_times.append(total_time)
+
+        if rank == 0:
+
+            print(
+                f"Bucket Size: {bucket_size_mb} MB | "
+                f"Step {step:02d} | "
+                f"Total Time: {total_time:.6f} sec"
+            )
+
+    if rank == 0:
+
+        avg_time = (
+            sum(total_times)
+            / len(total_times)
+        )
+
+        print("\n================================")
+        print(f"Bucket Size {bucket_size_mb} MB")
+        print("================================")
+
+        print(
+            f"Average Training Time: "
+            f"{avg_time:.6f} sec"
+        )
+
+    dist.destroy_process_group()
+
+
+# ============================================================
+# Main Function
+# ============================================================
+
+def main():
+
+    world_size = 2
+
+    bucket_sizes = [1, 10, 100, 1000]
+
+    for bucket_size_mb in bucket_sizes:
+
+        print("\n================================")
+        print(
+            f"Running benchmark with "
+            f"{bucket_size_mb} MB buckets"
+        )
+        print("================================")
+
+        mp.spawn(
+            train_worker,
+            args=(
+                world_size,
+                bucket_size_mb
+            ),
+            nprocs=world_size,
+            join=True
+        )
+
+
+if __name__ == "__main__":
+
+    main()

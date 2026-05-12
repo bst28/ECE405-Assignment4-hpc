@@ -1,0 +1,264 @@
+# ============================================================
+# Problem 1(a)
+# Benchmarking Script for Transformer Forward/Backward Passes
+# ============================================================
+
+# Import libraries
+import timeit                 # Used for timing execution
+import torch                  # Main PyTorch library
+import torch.nn as nn         # Neural network functions
+import numpy as np            # Used for averages/std deviation
+
+
+# ============================================================
+# Create a Basic Transformer Model
+# ============================================================
+
+class BasicTransformer(nn.Module):
+
+    # Initialize transformer model
+    def __init__(
+        self,
+        vocab_size,
+        d_model,
+        nhead,
+        num_layers,
+        dim_feedforward,
+        seq_len
+    ):
+        super().__init__()
+
+        # Embedding layer converts token IDs to vectors
+        self.embedding = nn.Embedding(vocab_size, d_model)
+
+        # Positional embedding helps model understand order
+        self.pos_embedding = nn.Parameter(
+            torch.randn(1, seq_len, d_model)
+        )
+
+        # Create one transformer encoder layer
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            batch_first=True
+        )
+
+        # Stack multiple encoder layers
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers
+        )
+
+        # Final linear layer
+        self.fc = nn.Linear(d_model, vocab_size)
+
+    # Forward pass
+    def forward(self, x):
+
+        # Add embeddings and positional information
+        x = self.embedding(x) + self.pos_embedding
+
+        # Pass through transformer
+        x = self.transformer(x)
+
+        # Final output layer
+        x = self.fc(x)
+
+        return x
+
+
+# ============================================================
+# Benchmark Function
+# ============================================================
+
+def benchmark(
+
+    # Hyperparameters
+    d_model=128,
+    nhead=4,
+    num_layers=2,
+    dim_feedforward=512,
+    batch_size=16,
+    seq_len=64,
+    vocab_size=1000,
+
+    # Benchmark settings
+    warmup_steps=5,
+    measure_steps=10,
+
+    # Whether to include backward pass
+    backward=True
+):
+
+    # Use GPU if available
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # --------------------------------------------------------
+    # Initialize Model
+    # --------------------------------------------------------
+
+    model = BasicTransformer(
+        vocab_size=vocab_size,
+        d_model=d_model,
+        nhead=nhead,
+        num_layers=num_layers,
+        dim_feedforward=dim_feedforward,
+        seq_len=seq_len
+    ).to(device)
+
+    # Loss function
+    criterion = nn.CrossEntropyLoss()
+
+    # Optimizer
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=1e-3
+    )
+
+    # --------------------------------------------------------
+    # Generate Random Batch Data
+    # --------------------------------------------------------
+
+    # Random input data
+    x = torch.randint(
+        0,
+        vocab_size,
+        (batch_size, seq_len)
+    ).to(device)
+
+    # Random target labels
+    y = torch.randint(
+        0,
+        vocab_size,
+        (batch_size, seq_len)
+    ).to(device)
+
+    # ========================================================
+    # Warm-Up Steps
+    # ========================================================
+
+    # Warm-up stabilizes GPU timing
+    for _ in range(warmup_steps):
+
+        # Clear gradients
+        optimizer.zero_grad()
+
+        # Forward pass
+        output = model(x)
+
+        # Run backward pass if enabled
+        if backward:
+
+            # Compute loss
+            loss = criterion(
+                output.view(-1, vocab_size),
+                y.view(-1)
+            )
+
+            # Compute gradients
+            loss.backward()
+
+            # Update weights
+            optimizer.step()
+
+        # Wait for GPU to finish
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+    # ========================================================
+    # Timed Benchmark Steps
+    # ========================================================
+
+    # Store timing results
+    times = []
+
+    # Run benchmark steps
+    for _ in range(measure_steps):
+
+        # Clear gradients
+        optimizer.zero_grad()
+
+        # Start timer
+        start = timeit.default_timer()
+
+        # Forward pass
+        output = model(x)
+
+        # Backward pass if enabled
+        if backward:
+
+            # Compute loss
+            loss = criterion(
+                output.view(-1, vocab_size),
+                y.view(-1)
+            )
+
+            # Backpropagation
+            loss.backward()
+
+            # Update weights
+            optimizer.step()
+
+        # Synchronize GPU
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+        # Stop timer
+        end = timeit.default_timer()
+
+        # Save elapsed time
+        times.append(end - start)
+
+    # ========================================================
+    # Compute Statistics
+    # ========================================================
+
+    # Average runtime
+    avg_time = np.mean(times)
+
+    # Standard deviation
+    std_time = np.std(times)
+
+    return avg_time, std_time
+
+
+# ============================================================
+# Main Program
+# ============================================================
+
+if __name__ == "__main__":
+
+    # --------------------------------------------------------
+    # Benchmark Forward + Backward Pass
+    # --------------------------------------------------------
+
+    avg_forward_backward, std_forward_backward = benchmark(
+        backward=True
+    )
+
+    # --------------------------------------------------------
+    # Benchmark Forward Only Pass
+    # --------------------------------------------------------
+
+    avg_forward_only, std_forward_only = benchmark(
+        backward=False
+    )
+
+    # --------------------------------------------------------
+    # Print Results
+    # --------------------------------------------------------
+
+    print("===================================")
+    print("Forward + Backward Pass")
+    print("===================================")
+
+    print(f"Average time: {avg_forward_backward:.6f} seconds")
+    print(f"Standard deviation: {std_forward_backward:.6f} seconds")
+
+    print("\n===================================")
+    print("Forward Only Pass")
+    print("===================================")
+
+    print(f"Average time: {avg_forward_only:.6f} seconds")
+    print(f"Standard deviation: {std_forward_only:.6f} seconds")

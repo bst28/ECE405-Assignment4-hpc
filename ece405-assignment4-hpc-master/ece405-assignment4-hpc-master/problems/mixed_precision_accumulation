@@ -1,0 +1,75 @@
+# ============================================================
+# Problem 3
+# Mixed Precision Accumulation
+# ============================================================
+
+import torch
+
+
+# ------------------------------------------------------------
+# Float32 Accumulation
+# ------------------------------------------------------------
+
+# Initialize tensor as float32
+s = torch.tensor(0, dtype=torch.float32)
+
+# Add 0.01 a thousand times
+for i in range(1000):
+    s += torch.tensor(0.01, dtype=torch.float32)
+
+# Print result
+print("Float32 accumulation:")
+print(s)
+
+
+# ------------------------------------------------------------
+# Float16 Accumulation
+# ------------------------------------------------------------
+
+# Initialize tensor as float16
+s = torch.tensor(0, dtype=torch.float16)
+
+# Add 0.01 a thousand times
+for i in range(1000):
+    s += torch.tensor(0.01, dtype=torch.float16)
+
+# Print result
+print("\nFloat16 accumulation:")
+print(s)
+
+
+# ------------------------------------------------------------
+# Float32 Accumulator with Float16 Values
+# ------------------------------------------------------------
+
+# Initialize accumulator as float32
+s = torch.tensor(0, dtype=torch.float32)
+
+# Add float16 values into float32 accumulator
+for i in range(1000):
+    s += torch.tensor(0.01, dtype=torch.float16)
+
+# Print result
+print("\nFloat32 accumulator with float16 values:")
+print(s)
+
+
+# ------------------------------------------------------------
+# Float16 Converted to Float32 Before Accumulation
+# ------------------------------------------------------------
+
+# Initialize accumulator as float32
+s = torch.tensor(0, dtype=torch.float32)
+
+# Convert float16 value to float32 before adding
+for i in range(1000):
+
+    # Create float16 tensor
+    x = torch.tensor(0.01, dtype=torch.float16)
+
+    # Convert to float32 and accumulate
+    s += x.type(torch.float32)
+
+# Print result
+print("\nFloat16 converted to float32 before accumulation:")
+print(s)

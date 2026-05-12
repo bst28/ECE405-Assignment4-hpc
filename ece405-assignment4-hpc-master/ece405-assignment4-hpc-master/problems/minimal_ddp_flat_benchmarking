@@ -1,0 +1,418 @@
+# ============================================================
+# Problem: minimal_ddp_flat_benchmarking
+# Flattened Gradient DDP Benchmark
+# ============================================================
+
+import os
+import time
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+
+# ============================================================
+# XL Transformer Model
+# ============================================================
+
+class XLTransformerModel(nn.Module):
+
+    def __init__(
+        self,
+        vocab_size=10000,
+        d_model=512,
+        nhead=8,
+        num_layers=8,
+        dim_feedforward=2048,
+        seq_len=256
+    ):
+        super().__init__()
+
+        # Token embedding
+        self.embedding = nn.Embedding(
+            vocab_size,
+            d_model
+        )
+
+        # Positional embedding
+        self.pos_embedding = nn.Parameter(
+            torch.randn(1, seq_len, d_model)
+        )
+
+        # Transformer encoder layer
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            batch_first=True
+        )
+
+        # Stack transformer layers
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers
+        )
+
+        # Output projection
+        self.fc = nn.Linear(
+            d_model,
+            vocab_size
+        )
+
+    # Forward pass
+    def forward(self, x):
+
+        x = self.embedding(x) + self.pos_embedding
+
+        x = self.transformer(x)
+
+        x = self.fc(x)
+
+        return x
+
+
+# ============================================================
+# Flattened Gradient All-Reduce
+# ============================================================
+
+def flat_allreduce_gradients(
+    model,
+    world_size,
+    device
+):
+
+    # --------------------------------------------------------
+    # Start communication timing
+    # --------------------------------------------------------
+
+    comm_start = time.time()
+
+    # --------------------------------------------------------
+    # Collect gradients into one flat tensor
+    # --------------------------------------------------------
+
+    grad_tensors = []
+
+    grad_shapes = []
+
+    grad_sizes = []
+
+    for param in model.parameters():
+
+        if param.grad is not None:
+
+            grad_tensors.append(
+                param.grad.view(-1)
+            )
+
+            grad_shapes.append(
+                param.grad.shape
+            )
+
+            grad_sizes.append(
+                param.grad.numel()
+            )
+
+    # --------------------------------------------------------
+    # Concatenate all gradients
+    # --------------------------------------------------------
+
+    flat_grad = torch.cat(
+        grad_tensors
+    )
+
+    # --------------------------------------------------------
+    # All-reduce flattened gradient tensor
+    # --------------------------------------------------------
+
+    dist.all_reduce(
+        flat_grad,
+        op=dist.ReduceOp.SUM
+    )
+
+    # Average gradients
+    flat_grad /= world_size
+
+    # --------------------------------------------------------
+    # Copy gradients back into model parameters
+    # --------------------------------------------------------
+
+    offset = 0
+
+    param_index = 0
+
+    for param in model.parameters():
+
+        if param.grad is not None:
+
+            size = grad_sizes[param_index]
+
+            shape = grad_shapes[param_index]
+
+            # Extract portion of flat tensor
+            grad_slice = flat_grad[
+                offset:offset + size
+            ]
+
+            # Reshape back to original shape
+            grad_slice = grad_slice.view(shape)
+
+            # Copy into parameter gradient
+            param.grad.copy_(grad_slice)
+
+            offset += size
+
+            param_index += 1
+
+    # --------------------------------------------------------
+    # Synchronize GPU
+    # --------------------------------------------------------
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    # --------------------------------------------------------
+    # End communication timing
+    # --------------------------------------------------------
+
+    comm_end = time.time()
+
+    return comm_end - comm_start
+
+
+# ============================================================
+# Worker Function
+# ============================================================
+
+def train_worker(rank, world_size):
+
+    # --------------------------------------------------------
+    # Distributed setup
+    # --------------------------------------------------------
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+
+    os.environ["MASTER_PORT"] = "29500"
+
+    dist.init_process_group(
+        backend="nccl",
+        rank=rank,
+        world_size=world_size
+    )
+
+    # --------------------------------------------------------
+    # GPU setup
+    # --------------------------------------------------------
+
+    torch.cuda.set_device(rank)
+
+    device = torch.device(f"cuda:{rank}")
+
+    # --------------------------------------------------------
+    # Set random seed
+    # --------------------------------------------------------
+
+    torch.manual_seed(0)
+
+    # --------------------------------------------------------
+    # Create model
+    # --------------------------------------------------------
+
+    model = XLTransformerModel().to(device)
+
+    # --------------------------------------------------------
+    # Loss function
+    # --------------------------------------------------------
+
+    criterion = nn.CrossEntropyLoss()
+
+    # --------------------------------------------------------
+    # Optimizer
+    # --------------------------------------------------------
+
+    optimizer = optim.AdamW(
+        model.parameters(),
+        lr=1e-4
+    )
+
+    # --------------------------------------------------------
+    # Training settings
+    # --------------------------------------------------------
+
+    batch_size = 4
+
+    seq_len = 256
+
+    vocab_size = 10000
+
+    num_steps = 10
+
+    total_times = []
+
+    communication_times = []
+
+    # ========================================================
+    # Training Loop
+    # ========================================================
+
+    for step in range(num_steps):
+
+        # ----------------------------------------------------
+        # Random input data
+        # ----------------------------------------------------
+
+        x = torch.randint(
+            0,
+            vocab_size,
+            (batch_size, seq_len),
+            device=device
+        )
+
+        # Random targets
+        y = torch.randint(
+            0,
+            vocab_size,
+            (batch_size, seq_len),
+            device=device
+        )
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+        # ----------------------------------------------------
+        # Start total timing
+        # ----------------------------------------------------
+
+        step_start = time.time()
+
+        optimizer.zero_grad()
+
+        # ----------------------------------------------------
+        # Forward pass
+        # ----------------------------------------------------
+
+        output = model(x)
+
+        # ----------------------------------------------------
+        # Compute loss
+        # ----------------------------------------------------
+
+        loss = criterion(
+            output.view(-1, vocab_size),
+            y.view(-1)
+        )
+
+        # ----------------------------------------------------
+        # Backward pass
+        # ----------------------------------------------------
+
+        loss.backward()
+
+        # ----------------------------------------------------
+        # Flattened gradient communication
+        # ----------------------------------------------------
+
+        comm_time = flat_allreduce_gradients(
+            model,
+            world_size,
+            device
+        )
+
+        # ----------------------------------------------------
+        # Optimizer step
+        # ----------------------------------------------------
+
+        optimizer.step()
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+        # ----------------------------------------------------
+        # End timing
+        # ----------------------------------------------------
+
+        step_end = time.time()
+
+        total_time = step_end - step_start
+
+        total_times.append(total_time)
+
+        communication_times.append(comm_time)
+
+        # ----------------------------------------------------
+        # Print results
+        # ----------------------------------------------------
+
+        if rank == 0:
+
+            print(
+                f"Step {step:02d} | "
+                f"Total Time: {total_time:.6f} sec | "
+                f"Communication Time: {comm_time:.6f} sec | "
+                f"Communication %: "
+                f"{(comm_time / total_time) * 100:.2f}%"
+            )
+
+    # ========================================================
+    # Summary
+    # ========================================================
+
+    if rank == 0:
+
+        avg_total = (
+            sum(total_times) / len(total_times)
+        )
+
+        avg_comm = (
+            sum(communication_times)
+            / len(communication_times)
+        )
+
+        print("\n==============================")
+        print("Flattened Gradient DDP Summary")
+        print("==============================")
+
+        print(
+            f"Average training step time: "
+            f"{avg_total:.6f} sec"
+        )
+
+        print(
+            f"Average communication time: "
+            f"{avg_comm:.6f} sec"
+        )
+
+        print(
+            f"Average communication percentage: "
+            f"{(avg_comm / avg_total) * 100:.2f}%"
+        )
+
+    # --------------------------------------------------------
+    # Cleanup
+    # --------------------------------------------------------
+
+    dist.destroy_process_group()
+
+
+# ============================================================
+# Main Function
+# ============================================================
+
+def main():
+
+    # Number of GPUs/processes
+    world_size = 2
+
+    # Spawn distributed processes
+    mp.spawn(
+        train_worker,
+        args=(world_size,),
+        nprocs=world_size,
+        join=True
+    )
+
+
+if __name__ == "__main__":
+
+    main()

@@ -1,0 +1,146 @@
+# ============================================================
+# Problem: ddp_overlap_bucketed
+# Custom DDP with bucketed gradient synchronization
+# ============================================================
+
+import torch
+import torch.nn as nn
+import torch.distributed as dist
+
+
+class DDP(nn.Module):
+    def __init__(self, module: torch.nn.Module, bucket_size_mb: float):
+        super().__init__()
+
+        self.module = module
+        self.world_size = dist.get_world_size()
+        self.bucket_size_bytes = bucket_size_mb * 1024 * 1024
+
+        self.handles = []
+        self.buckets = []
+
+        # Broadcast initial model weights from rank 0
+        for param in self.module.parameters():
+            dist.broadcast(param.data, src=0)
+
+        # Build buckets in reverse parameter order
+        self._build_buckets()
+
+        # Register hooks so communication starts during backward
+        self._register_hooks()
+
+    def _build_buckets(self):
+        current_bucket = []
+        current_size = 0
+
+        # Reverse order because gradients are usually ready in reverse
+        params = list(self.module.parameters())[::-1]
+
+        for param in params:
+            if not param.requires_grad:
+                continue
+
+            param_size = param.numel() * param.element_size()
+
+            if current_size + param_size > self.bucket_size_bytes and current_bucket:
+                self.buckets.append(current_bucket)
+                current_bucket = []
+                current_size = 0
+
+            current_bucket.append(param)
+            current_size += param_size
+
+        if current_bucket:
+            self.buckets.append(current_bucket)
+
+        # Track bucket readiness
+        self.param_to_bucket = {}
+
+        for bucket_id, bucket in enumerate(self.buckets):
+            for param in bucket:
+                self.param_to_bucket[param] = bucket_id
+
+    def _register_hooks(self):
+        self.bucket_ready_count = [0 for _ in self.buckets]
+        self.bucket_sizes = [len(bucket) for bucket in self.buckets]
+        self.bucket_launched = [False for _ in self.buckets]
+
+        for param in self.module.parameters():
+            if param.requires_grad:
+                param.register_hook(self._make_hook(param))
+
+    def _make_hook(self, param):
+        def hook(grad):
+            bucket_id = self.param_to_bucket[param]
+
+            self.bucket_ready_count[bucket_id] += 1
+
+            # Once all gradients in this bucket are ready, communicate bucket
+            if (
+                self.bucket_ready_count[bucket_id]
+                == self.bucket_sizes[bucket_id]
+                and not self.bucket_launched[bucket_id]
+            ):
+                self._launch_bucket_allreduce(bucket_id)
+
+            return grad
+
+        return hook
+
+    def _launch_bucket_allreduce(self, bucket_id):
+        bucket = self.buckets[bucket_id]
+
+        grad_views = []
+        shapes = []
+        sizes = []
+
+        for param in bucket:
+            grad_views.append(param.grad.view(-1))
+            shapes.append(param.grad.shape)
+            sizes.append(param.grad.numel())
+
+        flat_grad = torch.cat(grad_views)
+
+        handle = dist.all_reduce(
+            flat_grad,
+            op=dist.ReduceOp.SUM,
+            async_op=True
+        )
+
+        self.handles.append(
+            {
+                "handle": handle,
+                "flat_grad": flat_grad,
+                "bucket": bucket,
+                "shapes": shapes,
+                "sizes": sizes,
+            }
+        )
+
+        self.bucket_launched[bucket_id] = True
+
+    def forward(self, *inputs, **kwargs):
+        return self.module(*inputs, **kwargs)
+
+    def finish_gradient_synchronization(self):
+        # Wait for all bucket communications to finish
+        for item in self.handles:
+            item["handle"].wait()
+
+            flat_grad = item["flat_grad"] / self.world_size
+
+            offset = 0
+
+            for param, shape, size in zip(
+                item["bucket"],
+                item["shapes"],
+                item["sizes"]
+            ):
+                grad_slice = flat_grad[offset:offset + size].view(shape)
+                param.grad.copy_(grad_slice)
+                offset += size
+
+        # Reset for next training step
+        self.handles.clear()
+        self.bucket_ready_count = [0 for _ in self.buckets]
+        self.bucket_launched = [False for _ in self.buckets]

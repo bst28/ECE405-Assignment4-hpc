@@ -1,0 +1,579 @@
+# ============================================================
+# Problem 8
+# FlashAttention-2 Forward Pass
+# Pure PyTorch + Triton
+# ============================================================
+
+# Import libraries
+import math
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+
+
+# ============================================================
+# Problem 8(a)
+# Pure PyTorch FlashAttention Forward Pass
+# ============================================================
+
+class FlashAttentionPyTorch(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, Q, K, V, is_causal=False):
+
+        # ----------------------------------------------------
+        # Save tensors for backward pass
+        # ----------------------------------------------------
+
+        ctx.save_for_backward(Q, K, V)
+
+        # Save causal flag
+        ctx.is_causal = is_causal
+
+        # ----------------------------------------------------
+        # Get dimensions
+        # ----------------------------------------------------
+
+        B, Nq, D = Q.shape
+        _, Nk, _ = K.shape
+
+        # ----------------------------------------------------
+        # Scale factor
+        # ----------------------------------------------------
+
+        scale = 1.0 / math.sqrt(D)
+
+        # ----------------------------------------------------
+        # Compute attention scores
+        # ----------------------------------------------------
+
+        scores = torch.matmul(
+            Q,
+            K.transpose(-2, -1)
+        ) * scale
+
+        # ----------------------------------------------------
+        # Optional causal mask
+        # ----------------------------------------------------
+
+        if is_causal:
+
+            # Create lower triangular mask
+            mask = torch.tril(
+                torch.ones(
+                    Nq,
+                    Nk,
+                    device=Q.device
+                )
+            )
+
+            # Apply mask
+            scores = scores.masked_fill(
+                mask == 0,
+                -1e6
+            )
+
+        # ----------------------------------------------------
+        # Numerically stable softmax
+        # ----------------------------------------------------
+
+        max_scores = torch.max(
+            scores,
+            dim=-1,
+            keepdim=True
+        )[0]
+
+        stabilized_scores = scores - max_scores
+
+        exp_scores = torch.exp(stabilized_scores)
+
+        denom = torch.sum(
+            exp_scores,
+            dim=-1,
+            keepdim=True
+        )
+
+        probs = exp_scores / denom
+
+        # ----------------------------------------------------
+        # Output
+        # ----------------------------------------------------
+
+        O = torch.matmul(
+            probs,
+            V
+        )
+
+        # ----------------------------------------------------
+        # Logsumexp values
+        # ----------------------------------------------------
+
+        L = torch.log(denom) + max_scores
+
+        return O, L
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+
+        # Backward not implemented yet
+        raise NotImplementedError(
+            "Backward pass not implemented."
+        )
+
+
+# ============================================================
+# Problem 8(b)
+# Triton FlashAttention Kernel
+# ============================================================
+
+@triton.jit
+def flash_fwd_kernel(
+
+    # Tensor pointers
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    O_ptr,
+    L_ptr,
+
+    # Tensor strides
+    stride_qb,
+    stride_qq,
+    stride_qd,
+
+    stride_kb,
+    stride_kq,
+    stride_kd,
+
+    stride_vb,
+    stride_vq,
+    stride_vd,
+
+    stride_ob,
+    stride_oq,
+    stride_od,
+
+    stride_lb,
+    stride_lq,
+
+    # Tensor dimensions
+    N_QUERIES,
+    N_KEYS,
+
+    # Scale factor
+    scale,
+
+    # Hidden dimension
+    D: tl.constexpr,
+
+    # Tile sizes
+    Q_TILE_SIZE: tl.constexpr,
+    K_TILE_SIZE: tl.constexpr,
+
+    # Causal masking flag
+    is_causal: tl.constexpr
+):
+
+    # ========================================================
+    # Program Indices
+    # ========================================================
+
+    query_tile_index = tl.program_id(0)
+
+    batch_index = tl.program_id(1)
+
+    # ========================================================
+    # Query Tile Offsets
+    # ========================================================
+
+    q_offsets = (
+        query_tile_index * Q_TILE_SIZE
+        + tl.arange(0, Q_TILE_SIZE)
+    )
+
+    d_offsets = tl.arange(0, D)
+
+    # ========================================================
+    # Load Query Block
+    # ========================================================
+
+    Q_ptrs = (
+        Q_ptr
+        + batch_index * stride_qb
+        + q_offsets[:, None] * stride_qq
+        + d_offsets[None, :] * stride_qd
+    )
+
+    Q = tl.load(Q_ptrs)
+
+    # ========================================================
+    # Initialize Output Buffers
+    # ========================================================
+
+    Oi = tl.zeros(
+        (Q_TILE_SIZE, D),
+        dtype=tl.float32
+    )
+
+    li = tl.zeros(
+        (Q_TILE_SIZE,),
+        dtype=tl.float32
+    )
+
+    mi = tl.full(
+        (Q_TILE_SIZE,),
+        -float("inf"),
+        dtype=tl.float32
+    )
+
+    # ========================================================
+    # Iterate Across Key Tiles
+    # ========================================================
+
+    for key_start in range(
+        0,
+        N_KEYS,
+        K_TILE_SIZE
+    ):
+
+        # ----------------------------------------------------
+        # Key Offsets
+        # ----------------------------------------------------
+
+        k_offsets = (
+            key_start
+            + tl.arange(0, K_TILE_SIZE)
+        )
+
+        # ----------------------------------------------------
+        # Load Key Block
+        # ----------------------------------------------------
+
+        K_ptrs = (
+            K_ptr
+            + batch_index * stride_kb
+            + k_offsets[:, None] * stride_kq
+            + d_offsets[None, :] * stride_kd
+        )
+
+        K = tl.load(K_ptrs)
+
+        # ----------------------------------------------------
+        # Load Value Block
+        # ----------------------------------------------------
+
+        V_ptrs = (
+            V_ptr
+            + batch_index * stride_vb
+            + k_offsets[:, None] * stride_vq
+            + d_offsets[None, :] * stride_vd
+        )
+
+        V = tl.load(V_ptrs)
+
+        # ----------------------------------------------------
+        # Attention Scores
+        # ----------------------------------------------------
+
+        S = tl.dot(Q, tl.trans(K)) * scale
+
+        # ----------------------------------------------------
+        # Optional Causal Mask
+        # ----------------------------------------------------
+
+        if is_causal:
+
+            q_ids = q_offsets[:, None]
+
+            k_ids = k_offsets[None, :]
+
+            causal_mask = q_ids >= k_ids
+
+            S = tl.where(
+                causal_mask,
+                S,
+                -1e6
+            )
+
+        # ----------------------------------------------------
+        # Numerically Stable Softmax
+        # ----------------------------------------------------
+
+        mij = tl.maximum(
+            mi,
+            tl.max(S, axis=1)
+        )
+
+        P = tl.exp(S - mij[:, None])
+
+        lij = (
+            tl.exp(mi - mij) * li
+            + tl.sum(P, axis=1)
+        )
+
+        # ----------------------------------------------------
+        # Update Output Accumulator
+        # ----------------------------------------------------
+
+        Oi = (
+            (
+                tl.exp(mi - mij)
+            )[:, None] * Oi
+            + tl.dot(P.to(V.dtype), V)
+        )
+
+        # Update normalization values
+        li = lij
+
+        mi = mij
+
+    # ========================================================
+    # Normalize Output
+    # ========================================================
+
+    Oi = Oi / li[:, None]
+
+    # ========================================================
+    # Store Output
+    # ========================================================
+
+    O_ptrs = (
+        O_ptr
+        + batch_index * stride_ob
+        + q_offsets[:, None] * stride_oq
+        + d_offsets[None, :] * stride_od
+    )
+
+    tl.store(
+        O_ptrs,
+        Oi.to(tl.float16)
+    )
+
+    # ========================================================
+    # Store Logsumexp
+    # ========================================================
+
+    L_ptrs = (
+        L_ptr
+        + batch_index * stride_lb
+        + q_offsets * stride_lq
+    )
+
+    tl.store(
+        L_ptrs,
+        tl.log(li) + mi
+    )
+
+
+# ============================================================
+# Problem 8(b,c)
+# Triton FlashAttention Autograd Function
+# ============================================================
+
+class FlashAttentionTriton(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, Q, K, V, is_causal=False):
+
+        # Save tensors
+        ctx.save_for_backward(Q, K, V)
+
+        # Save causal flag
+        ctx.is_causal = is_causal
+
+        # ----------------------------------------------------
+        # Tensor dimensions
+        # ----------------------------------------------------
+
+        B, Nq, D = Q.shape
+        _, Nk, _ = K.shape
+
+        # ----------------------------------------------------
+        # Allocate outputs
+        # ----------------------------------------------------
+
+        O = torch.empty_like(Q)
+
+        L = torch.empty(
+            (B, Nq),
+            device=Q.device,
+            dtype=torch.float32
+        )
+
+        # ----------------------------------------------------
+        # Scale factor
+        # ----------------------------------------------------
+
+        scale = 1.0 / math.sqrt(D)
+
+        # ----------------------------------------------------
+        # Launch grid
+        # ----------------------------------------------------
+
+        grid = (
+            triton.cdiv(Nq, 16),
+            B
+        )
+
+        # ----------------------------------------------------
+        # Launch Triton Kernel
+        # ----------------------------------------------------
+
+        flash_fwd_kernel[grid](
+
+            # Tensor pointers
+            Q,
+            K,
+            V,
+            O,
+            L,
+
+            # Query strides
+            Q.stride(0),
+            Q.stride(1),
+            Q.stride(2),
+
+            # Key strides
+            K.stride(0),
+            K.stride(1),
+            K.stride(2),
+
+            # Value strides
+            V.stride(0),
+            V.stride(1),
+            V.stride(2),
+
+            # Output strides
+            O.stride(0),
+            O.stride(1),
+            O.stride(2),
+
+            # Logsumexp strides
+            L.stride(0),
+            L.stride(1),
+
+            # Dimensions
+            Nq,
+            Nk,
+
+            # Scale factor
+            scale,
+
+            # Hidden dimension
+            D=D,
+
+            # Tile sizes
+            Q_TILE_SIZE=16,
+            K_TILE_SIZE=16,
+
+            # Causal masking
+            is_causal=is_causal
+        )
+
+        return O, L
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+
+        # Backward not implemented
+        raise NotImplementedError(
+            "Backward pass not implemented."
+        )
+
+
+# ============================================================
+# Test Script
+# ============================================================
+
+if __name__ == "__main__":
+
+    # --------------------------------------------------------
+    # Device
+    # --------------------------------------------------------
+
+    device = "cuda"
+
+    # --------------------------------------------------------
+    # Tensor sizes
+    # --------------------------------------------------------
+
+    B = 2
+    N = 128
+    D = 64
+
+    # --------------------------------------------------------
+    # Create random tensors
+    # --------------------------------------------------------
+
+    Q = torch.randn(
+        B,
+        N,
+        D,
+        device=device,
+        dtype=torch.float16
+    )
+
+    K = torch.randn(
+        B,
+        N,
+        D,
+        device=device,
+        dtype=torch.float16
+    )
+
+    V = torch.randn(
+        B,
+        N,
+        D,
+        device=device,
+        dtype=torch.float16
+    )
+
+    # ========================================================
+    # Pure PyTorch FlashAttention
+    # ========================================================
+
+    print("======================================")
+    print("Pure PyTorch FlashAttention")
+    print("======================================")
+
+    O1, L1 = FlashAttentionPyTorch.apply(
+        Q,
+        K,
+        V,
+        False
+    )
+
+    print("Output shape:", O1.shape)
+
+    print("Logsumexp shape:", L1.shape)
+
+    # ========================================================
+    # Triton FlashAttention
+    # ========================================================
+
+    print("\n======================================")
+    print("Triton FlashAttention")
+    print("======================================")
+
+    O2, L2 = FlashAttentionTriton.apply(
+        Q,
+        K,
+        V,
+        False
+    )
+
+    print("Output shape:", O2.shape)
+
+    print("Logsumexp shape:", L2.shape)
+
+    # ========================================================
+    # Compare Outputs
+    # ========================================================
+
+    difference = torch.mean(
+        torch.abs(O1 - O2)
+    )
+
+    print("\nAverage Difference:", difference.item())

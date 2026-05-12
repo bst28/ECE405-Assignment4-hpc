@@ -1,0 +1,194 @@
+# ============================================================
+# Problem: naive_ddp_benchmarking
+# Benchmark naive DDP training + gradient communication time
+# ============================================================
+
+import os
+import time
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+
+# ============================================================
+# XL Toy Language Model
+# ============================================================
+
+class XLTransformerModel(nn.Module):
+    def __init__(self, vocab_size=10000, d_model=512, nhead=8,
+                 num_layers=8, dim_feedforward=2048, seq_len=256):
+        super().__init__()
+
+        self.embedding = nn.Embedding(vocab_size, d_model)
+
+        self.pos_embedding = nn.Parameter(
+            torch.randn(1, seq_len, d_model)
+        )
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            batch_first=True
+        )
+
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers
+        )
+
+        self.fc = nn.Linear(d_model, vocab_size)
+
+    def forward(self, x):
+        x = self.embedding(x) + self.pos_embedding
+        x = self.transformer(x)
+        x = self.fc(x)
+        return x
+
+
+# ============================================================
+# All-reduce each parameter gradient individually
+# ============================================================
+
+def allreduce_gradients(model, world_size, device):
+    comm_start = time.time()
+
+    for param in model.parameters():
+        if param.grad is not None:
+            dist.all_reduce(param.grad, op=dist.ReduceOp.SUM)
+            param.grad /= world_size
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    comm_end = time.time()
+
+    return comm_end - comm_start
+
+
+# ============================================================
+# Worker function for each GPU/process
+# ============================================================
+
+def train_worker(rank, world_size):
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29500"
+
+    dist.init_process_group(
+        backend="nccl",
+        rank=rank,
+        world_size=world_size
+    )
+
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+
+    torch.manual_seed(0)
+
+    model = XLTransformerModel().to(device)
+
+    criterion = nn.CrossEntropyLoss()
+
+    optimizer = optim.AdamW(
+        model.parameters(),
+        lr=1e-4
+    )
+
+    batch_size = 4
+    seq_len = 256
+    vocab_size = 10000
+    num_steps = 10
+
+    total_times = []
+    communication_times = []
+
+    for step in range(num_steps):
+        x = torch.randint(
+            0,
+            vocab_size,
+            (batch_size, seq_len),
+            device=device
+        )
+
+        y = torch.randint(
+            0,
+            vocab_size,
+            (batch_size, seq_len),
+            device=device
+        )
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+        step_start = time.time()
+
+        optimizer.zero_grad()
+
+        output = model(x)
+
+        loss = criterion(
+            output.view(-1, vocab_size),
+            y.view(-1)
+        )
+
+        loss.backward()
+
+        comm_time = allreduce_gradients(
+            model,
+            world_size,
+            device
+        )
+
+        optimizer.step()
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+        step_end = time.time()
+
+        total_time = step_end - step_start
+
+        total_times.append(total_time)
+        communication_times.append(comm_time)
+
+        if rank == 0:
+            print(
+                f"Step {step:02d} | "
+                f"Total Time: {total_time:.6f} sec | "
+                f"Gradient Communication Time: {comm_time:.6f} sec | "
+                f"Communication %: {(comm_time / total_time) * 100:.2f}%"
+            )
+
+    if rank == 0:
+        avg_total = sum(total_times) / len(total_times)
+        avg_comm = sum(communication_times) / len(communication_times)
+
+        print("\n==============================")
+        print("Naive DDP Benchmark Summary")
+        print("==============================")
+        print(f"Average training step time: {avg_total:.6f} sec")
+        print(f"Average gradient communication time: {avg_comm:.6f} sec")
+        print(f"Average communication percentage: {(avg_comm / avg_total) * 100:.2f}%")
+
+    dist.destroy_process_group()
+
+
+# ============================================================
+# Main
+# ============================================================
+
+def main():
+    world_size = 2
+
+    mp.spawn(
+        train_worker,
+        args=(world_size,),
+        nprocs=world_size,
+        join=True
+    )
+
+
+if __name__ == "__main__":
+    main()

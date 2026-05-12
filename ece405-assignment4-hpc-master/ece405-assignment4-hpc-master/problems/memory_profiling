@@ -1,0 +1,228 @@
+# ============================================================
+# Problem 5(a)
+# Memory Profiling Script
+# ============================================================
+
+# Import libraries
+import torch
+import torch.nn as nn
+from torch.profiler import profile
+from torch.profiler import ProfilerActivity
+
+
+# ============================================================
+# Basic Transformer Model
+# ============================================================
+
+class BasicTransformer(nn.Module):
+
+    def __init__(
+        self,
+        vocab_size,
+        d_model,
+        nhead,
+        num_layers,
+        dim_feedforward,
+        seq_len
+    ):
+        super().__init__()
+
+        # Embedding layer
+        self.embedding = nn.Embedding(vocab_size, d_model)
+
+        # Positional embeddings
+        self.pos_embedding = nn.Parameter(
+            torch.randn(1, seq_len, d_model)
+        )
+
+        # Transformer encoder layer
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            batch_first=True
+        )
+
+        # Stack encoder layers
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers
+        )
+
+        # Final linear layer
+        self.fc = nn.Linear(d_model, vocab_size)
+
+    # Forward pass
+    def forward(self, x):
+
+        # Add embeddings
+        x = self.embedding(x) + self.pos_embedding
+
+        # Pass through transformer
+        x = self.transformer(x)
+
+        # Final logits
+        x = self.fc(x)
+
+        return x
+
+
+# ============================================================
+# Memory Profiling Function
+# ============================================================
+
+def memory_profile(
+
+    # Model hyperparameters
+    d_model=256,
+    nhead=8,
+    num_layers=6,
+    dim_feedforward=1024,
+    batch_size=4,
+    seq_len=128,
+    vocab_size=10000,
+
+    # Whether to run full training step
+    training=True
+):
+
+    # Use GPU if available
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # --------------------------------------------------------
+    # Initialize Model
+    # --------------------------------------------------------
+
+    model = BasicTransformer(
+        vocab_size=vocab_size,
+        d_model=d_model,
+        nhead=nhead,
+        num_layers=num_layers,
+        dim_feedforward=dim_feedforward,
+        seq_len=seq_len
+    ).to(device)
+
+    # Loss function
+    criterion = nn.CrossEntropyLoss()
+
+    # Optimizer
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=1e-3
+    )
+
+    # --------------------------------------------------------
+    # Generate Random Batch Data
+    # --------------------------------------------------------
+
+    x = torch.randint(
+        0,
+        vocab_size,
+        (batch_size, seq_len)
+    ).to(device)
+
+    y = torch.randint(
+        0,
+        vocab_size,
+        (batch_size, seq_len)
+    ).to(device)
+
+    # ========================================================
+    # Start Memory Profiler
+    # ========================================================
+
+    with profile(
+
+        # Profile CPU + CUDA
+        activities=[
+            ProfilerActivity.CPU,
+            ProfilerActivity.CUDA
+        ],
+
+        # Track memory usage
+        profile_memory=True,
+
+        # Save tensor shapes
+        record_shapes=True
+
+    ) as prof:
+
+        # ----------------------------------------------------
+        # Forward Pass
+        # ----------------------------------------------------
+
+        output = model(x)
+
+        # ----------------------------------------------------
+        # Optional Full Training Step
+        # ----------------------------------------------------
+
+        if training:
+
+            # Compute loss
+            loss = criterion(
+                output.view(-1, vocab_size),
+                y.view(-1)
+            )
+
+            # Backward pass
+            loss.backward()
+
+            # Optimizer update
+            optimizer.step()
+
+            # Clear gradients
+            optimizer.zero_grad()
+
+        # Wait for GPU operations to finish
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+    # ========================================================
+    # Print Profiling Results
+    # ========================================================
+
+    print(
+        prof.key_averages().table(
+            sort_by="self_cuda_memory_usage",
+            row_limit=20
+        )
+    )
+
+    # Save memory timeline for visualization
+    prof.export_chrome_trace("memory_trace.json")
+
+    print("\nMemory trace saved as memory_trace.json")
+
+
+# ============================================================
+# Main Program
+# ============================================================
+
+if __name__ == "__main__":
+
+    # --------------------------------------------------------
+    # Forward Pass Only
+    # --------------------------------------------------------
+
+    print("===================================")
+    print("Forward Pass Only")
+    print("===================================")
+
+    memory_profile(
+        seq_len=128,
+        training=False
+    )
+
+    # --------------------------------------------------------
+    # Full Training Step
+    # --------------------------------------------------------
+
+    print("\n===================================")
+    print("Full Training Step")
+    print("===================================")
+
+    memory_profile(
+        seq_len=128,
+        training=True
+    )

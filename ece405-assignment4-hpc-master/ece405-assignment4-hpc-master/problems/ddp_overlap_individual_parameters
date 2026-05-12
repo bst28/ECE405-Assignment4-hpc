@@ -1,0 +1,361 @@
+# ============================================================
+# Problem: ddp_overlap_individual_parameters
+# Custom Distributed Data Parallel Wrapper
+# Overlap gradient communication with backward pass
+# ============================================================
+
+import os
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+
+# ============================================================
+# Simple Toy Model
+# ============================================================
+
+class ToyModel(nn.Module):
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.fc1 = nn.Linear(10, 32)
+
+        self.relu = nn.ReLU()
+
+        self.fc2 = nn.Linear(32, 1)
+
+    # Forward pass
+    def forward(self, x):
+
+        x = self.fc1(x)
+
+        x = self.relu(x)
+
+        x = self.fc2(x)
+
+        return x
+
+
+# ============================================================
+# Custom DDP Wrapper
+# ============================================================
+
+class DDP(nn.Module):
+
+    def __init__(self, module):
+
+        super().__init__()
+
+        # ----------------------------------------------------
+        # Wrapped model
+        # ----------------------------------------------------
+
+        self.module = module
+
+        # ----------------------------------------------------
+        # Distributed information
+        # ----------------------------------------------------
+
+        self.rank = dist.get_rank()
+
+        self.world_size = dist.get_world_size()
+
+        # ----------------------------------------------------
+        # Store async communication handles
+        # ----------------------------------------------------
+
+        self.handles = []
+
+        # ----------------------------------------------------
+        # Broadcast initial parameters
+        # ----------------------------------------------------
+
+        for param in self.module.parameters():
+
+            dist.broadcast(
+                param.data,
+                src=0
+            )
+
+        # ----------------------------------------------------
+        # Register backward hooks
+        # ----------------------------------------------------
+
+        for param in self.module.parameters():
+
+            # Skip frozen parameters
+            if not param.requires_grad:
+                continue
+
+            # Register hook
+            param.register_hook(
+                self._make_hook(param)
+            )
+
+    # ========================================================
+    # Create gradient synchronization hook
+    # ========================================================
+
+    def _make_hook(self, param):
+
+        def hook(grad):
+
+            # ------------------------------------------------
+            # Launch asynchronous all-reduce
+            # ------------------------------------------------
+
+            handle = dist.all_reduce(
+                grad,
+                op=dist.ReduceOp.SUM,
+                async_op=True
+            )
+
+            # ------------------------------------------------
+            # Save handle + parameter
+            # ------------------------------------------------
+
+            self.handles.append(
+                (handle, grad)
+            )
+
+            return grad
+
+        return hook
+
+    # ========================================================
+    # Forward pass
+    # ========================================================
+
+    def forward(self, *inputs, **kwargs):
+
+        return self.module(*inputs, **kwargs)
+
+    # ========================================================
+    # Finish gradient synchronization
+    # ========================================================
+
+    def finish_gradient_synchronization(self):
+
+        # ----------------------------------------------------
+        # Wait for all communication to finish
+        # ----------------------------------------------------
+
+        for handle, grad in self.handles:
+
+            handle.wait()
+
+            # ------------------------------------------------
+            # Average gradients
+            # ------------------------------------------------
+
+            grad /= self.world_size
+
+        # ----------------------------------------------------
+        # Clear handles
+        # ----------------------------------------------------
+
+        self.handles.clear()
+
+
+# ============================================================
+# Distributed Worker Function
+# ============================================================
+
+def train_worker(rank, world_size):
+
+    # --------------------------------------------------------
+    # Distributed environment setup
+    # --------------------------------------------------------
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+
+    os.environ["MASTER_PORT"] = "29500"
+
+    # --------------------------------------------------------
+    # Initialize process group
+    # --------------------------------------------------------
+
+    dist.init_process_group(
+        backend="gloo",
+        rank=rank,
+        world_size=world_size
+    )
+
+    # --------------------------------------------------------
+    # Device setup
+    # --------------------------------------------------------
+
+    device = torch.device("cpu")
+
+    # --------------------------------------------------------
+    # Create model
+    # --------------------------------------------------------
+
+    model = ToyModel().to(device)
+
+    # Wrap model with custom DDP
+    ddp_model = DDP(model)
+
+    # --------------------------------------------------------
+    # Loss function
+    # --------------------------------------------------------
+
+    criterion = nn.MSELoss()
+
+    # --------------------------------------------------------
+    # Optimizer
+    # --------------------------------------------------------
+
+    optimizer = optim.SGD(
+        ddp_model.parameters(),
+        lr=0.01
+    )
+
+    # --------------------------------------------------------
+    # Use same random seed
+    # --------------------------------------------------------
+
+    torch.manual_seed(0)
+
+    # ========================================================
+    # Training Loop
+    # ========================================================
+
+    train_steps = 20
+
+    for step in range(train_steps):
+
+        # ----------------------------------------------------
+        # Random batch
+        # ----------------------------------------------------
+
+        x = torch.randn(
+            32,
+            10,
+            device=device
+        )
+
+        y = torch.randn(
+            32,
+            1,
+            device=device
+        )
+
+        # ----------------------------------------------------
+        # Forward pass
+        # ----------------------------------------------------
+
+        logits = ddp_model(x)
+
+        # ----------------------------------------------------
+        # Compute loss
+        # ----------------------------------------------------
+
+        loss = criterion(
+            logits,
+            y
+        )
+
+        # ----------------------------------------------------
+        # Clear gradients
+        # ----------------------------------------------------
+
+        optimizer.zero_grad()
+
+        # ----------------------------------------------------
+        # Backward pass
+        # ----------------------------------------------------
+
+        loss.backward()
+
+        # ----------------------------------------------------
+        # Finish async gradient synchronization
+        # ----------------------------------------------------
+
+        ddp_model.finish_gradient_synchronization()
+
+        # ----------------------------------------------------
+        # Optimizer step
+        # ----------------------------------------------------
+
+        optimizer.step()
+
+        # ----------------------------------------------------
+        # Print loss
+        # ----------------------------------------------------
+
+        if rank == 0:
+
+            print(
+                f"Step {step:02d} | "
+                f"Loss: {loss.item():.6f}"
+            )
+
+    # ========================================================
+    # Verify Parameters Match
+    # ========================================================
+
+    for name, param in ddp_model.named_parameters():
+
+        local_param = param.data.clone()
+
+        gathered = [
+            torch.zeros_like(local_param)
+            for _ in range(world_size)
+        ]
+
+        dist.all_gather(
+            gathered,
+            local_param
+        )
+
+        match = True
+
+        for other_param in gathered[1:]:
+
+            if not torch.allclose(
+                gathered[0],
+                other_param,
+                atol=1e-5
+            ):
+
+                match = False
+
+        if rank == 0:
+
+            print(
+                f"{name} synchronized: {match}"
+            )
+
+    # --------------------------------------------------------
+    # Cleanup
+    # --------------------------------------------------------
+
+    dist.destroy_process_group()
+
+
+# ============================================================
+# Main Function
+# ============================================================
+
+def main():
+
+    # Number of distributed processes
+    world_size = 2
+
+    # Spawn workers
+    mp.spawn(
+        train_worker,
+        args=(world_size,),
+        nprocs=world_size,
+        join=True
+    )
+
+
+if __name__ == "__main__":
+
+    main()

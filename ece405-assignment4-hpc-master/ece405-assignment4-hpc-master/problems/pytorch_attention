@@ -1,0 +1,247 @@
+# ============================================================
+# Problem 6(a)
+# PyTorch Attention Benchmarking
+# ============================================================
+
+# Import libraries
+import time
+import torch
+import torch.nn.functional as F
+
+
+# ============================================================
+# Device Setup
+# ============================================================
+
+# Use GPU if available
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+# ============================================================
+# Benchmark Settings
+# ============================================================
+
+# Fixed batch size
+batch_size = 8
+
+# Head embedding dimensions
+d_model_values = [16, 32, 64, 128]
+
+# Sequence lengths
+seq_lengths = [256, 1024, 4096, 8192, 16384]
+
+# Number of warm-up runs
+warmup_steps = 5
+
+# Number of timed runs
+timed_steps = 100
+
+
+# ============================================================
+# Attention Benchmark Function
+# ============================================================
+
+def benchmark_attention(d_model, seq_len):
+
+    print("\n================================================")
+    print(f"d_model = {d_model}, seq_len = {seq_len}")
+    print("================================================")
+
+    try:
+
+        # ----------------------------------------------------
+        # Create Random Q, K, V Tensors
+        # ----------------------------------------------------
+
+        # Shape: (batch_size, seq_len, d_model)
+        Q = torch.randn(
+            batch_size,
+            seq_len,
+            d_model,
+            device=device,
+            requires_grad=True
+        )
+
+        K = torch.randn(
+            batch_size,
+            seq_len,
+            d_model,
+            device=device,
+            requires_grad=True
+        )
+
+        V = torch.randn(
+            batch_size,
+            seq_len,
+            d_model,
+            device=device,
+            requires_grad=True
+        )
+
+        # ====================================================
+        # Warm-Up Forward Passes
+        # ====================================================
+
+        for _ in range(warmup_steps):
+
+            # Attention computation
+            output = F.scaled_dot_product_attention(
+                Q,
+                K,
+                V
+            )
+
+            # Synchronize GPU
+            if device == "cuda":
+                torch.cuda.synchronize()
+
+        # ====================================================
+        # Timed Forward Passes
+        # ====================================================
+
+        forward_times = []
+
+        for _ in range(timed_steps):
+
+            # Start timer
+            start = time.time()
+
+            # Forward attention
+            output = F.scaled_dot_product_attention(
+                Q,
+                K,
+                V
+            )
+
+            # Synchronize GPU
+            if device == "cuda":
+                torch.cuda.synchronize()
+
+            # End timer
+            end = time.time()
+
+            # Save elapsed time
+            forward_times.append(end - start)
+
+        # Average forward time
+        avg_forward = sum(forward_times) / len(forward_times)
+
+        # ====================================================
+        # Memory Before Backward Pass
+        # ====================================================
+
+        if device == "cuda":
+
+            # Get allocated GPU memory in MB
+            memory_before_backward = (
+                torch.cuda.memory_allocated() / (1024 ** 2)
+            )
+
+        else:
+            memory_before_backward = 0
+
+        # ====================================================
+        # Warm-Up Backward Passes
+        # ====================================================
+
+        for _ in range(warmup_steps):
+
+            output = F.scaled_dot_product_attention(
+                Q,
+                K,
+                V
+            )
+
+            # Create simple scalar loss
+            loss = output.sum()
+
+            # Backward pass
+            loss.backward()
+
+            # Clear gradients
+            Q.grad = None
+            K.grad = None
+            V.grad = None
+
+            # Synchronize GPU
+            if device == "cuda":
+                torch.cuda.synchronize()
+
+        # ====================================================
+        # Timed Backward Passes
+        # ====================================================
+
+        backward_times = []
+
+        for _ in range(timed_steps):
+
+            # Forward pass
+            output = F.scaled_dot_product_attention(
+                Q,
+                K,
+                V
+            )
+
+            # Simple scalar loss
+            loss = output.sum()
+
+            # Start timer
+            start = time.time()
+
+            # Backward pass
+            loss.backward()
+
+            # Synchronize GPU
+            if device == "cuda":
+                torch.cuda.synchronize()
+
+            # End timer
+            end = time.time()
+
+            # Save elapsed time
+            backward_times.append(end - start)
+
+            # Clear gradients
+            Q.grad = None
+            K.grad = None
+            V.grad = None
+
+        # Average backward time
+        avg_backward = (
+            sum(backward_times) / len(backward_times)
+        )
+
+        # ====================================================
+        # Print Results
+        # ====================================================
+
+        print(f"Average Forward Time : {avg_forward:.6f} sec")
+        print(f"Average Backward Time: {avg_backward:.6f} sec")
+
+        print(
+            f"Memory Before Backward: "
+            f"{memory_before_backward:.2f} MB"
+        )
+
+    except RuntimeError as e:
+
+        # Catch out-of-memory errors
+        print("OUT OF MEMORY ERROR")
+        print(e)
+
+        # Clear GPU cache
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
+
+# ============================================================
+# Run All Configurations
+# ============================================================
+
+for d_model in d_model_values:
+    for seq_len in seq_lengths:
+
+        benchmark_attention(
+            d_model,
+            seq_len
+        )
